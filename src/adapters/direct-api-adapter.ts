@@ -68,6 +68,16 @@ export type DirectApiRuntimeProfile = {
   authentication:
     | { kind: "direct" }
     | {
+        /**
+         * DeepSeek's OpenAI-compatible Chat Completions API. Thinking mode
+         * (on by default) requires every earlier assistant turn to carry its
+         * reasoning_content when tools are sent, so prior conversation goes in
+         * the user message and tool-loop turns pass reasoning back.
+         */
+        kind: "deepseek";
+        baseUrl: string;
+      }
+    | {
         kind: "openrouter";
         baseUrl: string;
         providerRouting: NonNullable<DirectAuthentication["providerRouting"]>;
@@ -218,6 +228,20 @@ export class DirectApiAdapter implements RuntimeAdapter {
           "RUNTIME_AUTHENTICATION_REQUIRED",
           `${this.profile.providerName} authentication failed`,
           401,
+        );
+      }
+      if (status === 402 || this.isQuotaError(error)) {
+        throw new RunnerError(
+          "RUNTIME_USAGE_LIMIT_EXCEEDED",
+          `${this.profile.providerName} account has no remaining balance or quota. Top up the provider account or use another runtime.`,
+          429,
+        );
+      }
+      if (status === 503) {
+        throw new RunnerError(
+          "RUNTIME_UNAVAILABLE",
+          `${this.profile.providerName} is overloaded or unavailable`,
+          503,
         );
       }
       throw new RunnerError(
@@ -421,10 +445,18 @@ export class DirectApiAdapter implements RuntimeAdapter {
     client: OpenAI,
     authentication: DirectAuthentication,
   ): Promise<void> {
+    const deepseek = this.profile.authentication.kind === "deepseek";
     const messages: ChatCompletionMessageParam[] = [
       { role: "system", content: this.systemPrompt(run.request) },
-      ...run.request.context.map(({ role, body }) => ({ role, content: body })),
-      { role: "user", content: run.request.message },
+      ...(deepseek
+        ? [{ role: "user" as const, content: this.turnMessage(run.request) }]
+        : [
+            ...run.request.context.map(({ role, body }) => ({
+              role,
+              content: body,
+            })),
+            { role: "user" as const, content: run.request.message },
+          ]),
     ];
     const tools: ChatCompletionTool[] = this.availableMcpTools(run).map(
       (definition) => ({
@@ -443,7 +475,7 @@ export class DirectApiAdapter implements RuntimeAdapter {
           messages,
           ...(tools.length > 0 ? { tools, tool_choice: "auto" as const } : {}),
           stream: true,
-          ...(this.profile.authentication.kind === "direct"
+          ...(this.profile.authentication.kind !== "openrouter"
             ? { stream_options: { include_usage: true } }
             : {}),
           ...(authentication.providerRouting
@@ -464,6 +496,7 @@ export class DirectApiAdapter implements RuntimeAdapter {
         { signal: run.abortController.signal },
       );
       let text = "";
+      let reasoning = "";
       let usageObserved = false;
       let rawUsage: unknown = null;
       let usageModel: string | null = null;
@@ -480,6 +513,11 @@ export class DirectApiAdapter implements RuntimeAdapter {
           const safe = run.redactor.text(delta.content);
           text += safe;
           run.emit("assistant.delta", { delta: safe });
+        }
+        const reasoningDelta = (delta as { reasoning_content?: unknown })
+          ?.reasoning_content;
+        if (deepseek && typeof reasoningDelta === "string") {
+          reasoning += reasoningDelta;
         }
         for (const toolCall of delta?.tool_calls ?? []) {
           const current = calls.get(toolCall.index) ?? {
@@ -578,7 +616,9 @@ export class DirectApiAdapter implements RuntimeAdapter {
         role: "assistant",
         content: text || null,
         tool_calls: toolCalls,
-      });
+        // DeepSeek rejects a tool loop whose assistant turns lost reasoning.
+        ...(deepseek ? { reasoning_content: reasoning } : {}),
+      } as ChatCompletionMessageParam);
       for (const call of toolCalls) {
         messages.push({
           role: "tool",
@@ -925,6 +965,14 @@ export class DirectApiAdapter implements RuntimeAdapter {
         401,
       );
     }
+    if (this.profile.authentication.kind === "deepseek") {
+      return {
+        mode: "api_key",
+        credential: authentication.credential,
+        baseUrl: this.profile.authentication.baseUrl,
+        apiFormat: "chat_completions",
+      };
+    }
     if (this.profile.authentication.kind === "openrouter") {
       return {
         mode: "api_key",
@@ -953,13 +1001,13 @@ export class DirectApiAdapter implements RuntimeAdapter {
 
   private assertBudgetSupport(request: AgentExecutionRequest): void {
     if (
-      this.profile.authentication.kind === "direct" &&
+      this.profile.authentication.kind !== "openrouter" &&
       request.budget?.maxCostUsd != null &&
       !request.budget.pricing
     ) {
       throw new RunnerError(
         "RUNTIME_BUDGET_UNSUPPORTED",
-        "Direct API requires pricing to enforce a run cost limit",
+        `${this.profile.providerName} requires pricing to enforce a run cost limit`,
         409,
       );
     }
@@ -995,6 +1043,13 @@ export class DirectApiAdapter implements RuntimeAdapter {
       ),
       `USER: ${request.message}`,
     ].join("\n\n");
+  }
+
+  private isQuotaError(error: unknown): boolean {
+    const message = error instanceof Error ? error.message : "";
+    return /insufficient[_ ](?:quota|balance)|run out of balance/i.test(
+      message,
+    );
   }
 
   private errorStatus(error: unknown): number | null {
