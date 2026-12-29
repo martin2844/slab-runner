@@ -25,6 +25,10 @@ const envSchema = z
       (value) => (value === "" ? undefined : value),
       z.coerce.number().int().min(1).max(1_000).optional(),
     ),
+    RUNNER_THREAD_IDLE_HOURS: z.preprocess(
+      (value) => (value === "" ? undefined : value),
+      z.coerce.number().min(1).max(720).default(24),
+    ),
     RUNNER_GIT_ALLOW_FILE_REMOTES: z.string().trim().optional(),
   })
   .superRefine((value, context) => {
@@ -53,6 +57,8 @@ export interface RunnerConfig {
   codeRoot: string;
   /** Concurrent active runs; `null` means unlimited. */
   maxActiveRuns: number | null;
+  /** Codex conversations unused for this long are unloaded from memory. */
+  threadIdleMs: number;
   gitAllowFileRemotes: boolean;
 }
 
@@ -108,6 +114,7 @@ export function loadConfig(
       (parsed.RUNNER_PROFILE === "code"
         ? DEFAULT_CODE_PROFILE_MAX_ACTIVE_RUNS
         : null),
+    threadIdleMs: parsed.RUNNER_THREAD_IDLE_HOURS * 60 * 60_000,
     gitAllowFileRemotes: ["1", "true"].includes(
       parsed.RUNNER_GIT_ALLOW_FILE_REMOTES?.toLowerCase() ?? "",
     ),

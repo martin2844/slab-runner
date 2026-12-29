@@ -1,5 +1,8 @@
-import { describe, expect, it, vi } from "vitest";
-import { CodexAdapter } from "../src/adapters/codex-adapter.js";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import {
+  CodexAdapter,
+  type CodexAdapterOptions,
+} from "../src/adapters/codex-adapter.js";
 import type { RunnerEvent } from "../src/runtime/protocol.js";
 import { executionRequest } from "./helpers/fixtures.js";
 import { FakeAppServerConnection } from "./helpers/fake-connection.js";
@@ -1824,5 +1827,222 @@ describe("CodexAdapter", () => {
     const { connection, completion } = await activeTurn();
     connection.crash();
     await expect(completion).rejects.toMatchObject({ code: "RUNTIME_CRASHED" });
+  });
+});
+
+describe("CodexAdapter idle conversations", () => {
+  const MINUTE = 60_000;
+  const HOUR = 60 * MINUTE;
+
+  beforeEach(() => {
+    vi.useFakeTimers();
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  /** A Codex double that remembers which conversations it has in memory. */
+  async function startedAdapter(options: CodexAdapterOptions = {}) {
+    const connection = new FakeAppServerConnection();
+    const loaded = new Set<string>();
+    const released: string[] = [];
+    const failures = new Set<string>();
+    let created = 0;
+    connection.requestHandler = (method, params) => {
+      const threadId = String((params as { threadId?: string }).threadId);
+      if (failures.has(method)) return Promise.reject(new Error("rpc failed"));
+      if (method === "thread/start" || method === "thread/fork") {
+        const id = `thread-${(created += 1)}`;
+        loaded.add(id);
+        return Promise.resolve({ thread: { id } });
+      }
+      if (method === "thread/loaded/list")
+        return Promise.resolve({ data: [...loaded], nextCursor: null });
+      if (method === "thread/unsubscribe") {
+        loaded.delete(threadId);
+        released.push(threadId);
+        return Promise.resolve({ status: "unsubscribed" });
+      }
+      if (method === "turn/start")
+        return Promise.resolve({ turn: { id: "turn-1" } });
+      return Promise.resolve({});
+    };
+    const logger = { info: vi.fn(), warn: vi.fn(), error: vi.fn() };
+    const adapter = new CodexAdapter(connection, "/tmp/safe-runner-cwd", {
+      logger,
+      ...options,
+    });
+    await adapter.start();
+
+    const begin = (runId: string, threadId: string) =>
+      adapter.runTurn({
+        request: executionRequest({ runId }),
+        runtimeThreadId: threadId,
+        emit: () => {},
+      });
+    const complete = (threadId: string) =>
+      connection.serverNotification({
+        method: "turn/completed",
+        params: { threadId, turn: { status: "completed" } },
+      });
+    return {
+      adapter,
+      connection,
+      loaded,
+      released,
+      failures,
+      logger,
+      begin,
+      complete,
+      async converse(runId: string, threadId?: string) {
+        const id = threadId
+          ? await adapter.resumeThread(
+              executionRequest({ thread: { runtimeThreadId: threadId } }),
+            )
+          : await adapter.startThread(executionRequest());
+        const run = begin(runId, id);
+        await vi.advanceTimersByTimeAsync(0);
+        complete(id);
+        await run;
+        return id;
+      },
+    };
+  }
+
+  it("keeps the conversations of the day and releases the ones from the day before", async () => {
+    const codex = await startedAdapter();
+    const yesterday = await codex.converse("run-1");
+    await vi.advanceTimersByTimeAsync(20 * HOUR);
+    const today = await codex.converse("run-2");
+    expect(codex.released).toEqual([]);
+
+    await vi.advanceTimersByTimeAsync(4 * HOUR + 15 * MINUTE);
+
+    expect(codex.released).toEqual([yesterday]);
+    expect([...codex.loaded]).toEqual([today]);
+    expect(codex.logger.info).toHaveBeenCalledWith(
+      "idle conversations released",
+      { runtime: "codex", released: 1, failed: 0, loaded: 2 },
+    );
+  });
+
+  it("counts the idle time from the last message, not from the first", async () => {
+    const codex = await startedAdapter();
+    const first = await codex.converse("run-1");
+    await vi.advanceTimersByTimeAsync(23 * HOUR);
+    const continued = await codex.converse("run-2", first);
+    expect(codex.released).toEqual([first]);
+
+    await vi.advanceTimersByTimeAsync(23 * HOUR);
+    expect([...codex.loaded]).toEqual([continued]);
+
+    await vi.advanceTimersByTimeAsync(HOUR + 15 * MINUTE);
+    expect([...codex.loaded]).toEqual([]);
+  });
+
+  it("never releases a conversation with an active run", async () => {
+    const codex = await startedAdapter();
+    const threadId = await codex.adapter.startThread(executionRequest());
+    const run = codex.begin("run-1", threadId);
+    await vi.advanceTimersByTimeAsync(72 * HOUR);
+    expect(codex.released).toEqual([]);
+
+    codex.complete(threadId);
+    await run;
+    await vi.advanceTimersByTimeAsync(23 * HOUR);
+    expect(codex.released).toEqual([]);
+    await vi.advanceTimersByTimeAsync(HOUR + 15 * MINUTE);
+    expect(codex.released).toEqual([threadId]);
+  });
+
+  it("continues a released conversation from its stored history", async () => {
+    const codex = await startedAdapter();
+    const threadId = await codex.converse("run-1");
+    await vi.advanceTimersByTimeAsync(25 * HOUR);
+    expect([...codex.loaded]).toEqual([]);
+
+    await codex.converse("run-2", threadId);
+    expect(codex.connection.requests).toContainEqual(
+      expect.objectContaining({
+        method: "thread/fork",
+        params: expect.objectContaining({ threadId }) as unknown,
+      }),
+    );
+  });
+
+  it("releases loaded conversations that no run opened, counting from when they were seen", async () => {
+    const codex = await startedAdapter();
+    codex.loaded.add("sub-agent");
+    await vi.advanceTimersByTimeAsync(23 * HOUR);
+    expect(codex.released).toEqual([]);
+    await vi.advanceTimersByTimeAsync(2 * HOUR);
+    expect(codex.released).toEqual(["sub-agent"]);
+  });
+
+  it("tries again when a release fails", async () => {
+    const codex = await startedAdapter();
+    const threadId = await codex.converse("run-1");
+    codex.failures.add("thread/unsubscribe");
+    await vi.advanceTimersByTimeAsync(24 * HOUR + 15 * MINUTE);
+    expect([...codex.loaded]).toEqual([threadId]);
+    expect(codex.logger.info).toHaveBeenLastCalledWith(
+      "idle conversations released",
+      { runtime: "codex", released: 0, failed: 1, loaded: 1 },
+    );
+
+    codex.failures.clear();
+    await vi.advanceTimersByTimeAsync(15 * MINUTE);
+    expect(codex.released).toEqual([threadId]);
+  });
+
+  it("survives a failed check and an unavailable runtime", async () => {
+    const codex = await startedAdapter();
+    const threadId = await codex.converse("run-1");
+    codex.failures.add("thread/loaded/list");
+    await vi.advanceTimersByTimeAsync(25 * HOUR);
+    expect(codex.logger.warn).toHaveBeenCalledWith(
+      "idle conversations could not be checked",
+      { runtime: "codex" },
+    );
+
+    codex.failures.clear();
+    codex.connection.ready = false;
+    const before = codex.connection.requests.length;
+    await vi.advanceTimersByTimeAsync(HOUR);
+    expect(codex.connection.requests).toHaveLength(before);
+
+    codex.connection.ready = true;
+    await vi.advanceTimersByTimeAsync(15 * MINUTE);
+    expect(codex.released).toEqual([threadId]);
+  });
+
+  it("keeps checking when Codex was not available at startup", async () => {
+    const connection = new FakeAppServerConnection();
+    connection.start = () => Promise.reject(new Error("not installed"));
+    const adapter = new CodexAdapter(connection, "/tmp/safe-runner-cwd");
+    await expect(adapter.start()).rejects.toThrow("not installed");
+    await vi.advanceTimersByTimeAsync(15 * MINUTE);
+    expect(connection.requests).toEqual([
+      { method: "thread/loaded/list", params: {} },
+    ]);
+  });
+
+  it("honours a shorter idle time", async () => {
+    const codex = await startedAdapter({ threadIdleMs: HOUR });
+    const threadId = await codex.converse("run-1");
+    await vi.advanceTimersByTimeAsync(45 * MINUTE);
+    expect(codex.released).toEqual([]);
+    await vi.advanceTimersByTimeAsync(30 * MINUTE);
+    expect(codex.released).toEqual([threadId]);
+  });
+
+  it("stops checking after shutdown", async () => {
+    const codex = await startedAdapter();
+    await codex.converse("run-1");
+    await codex.adapter.shutdown();
+    codex.connection.ready = true;
+    await vi.advanceTimersByTimeAsync(48 * HOUR);
+    expect(codex.released).toEqual([]);
   });
 });

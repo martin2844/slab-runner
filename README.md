@@ -69,6 +69,7 @@ container network. It does not accept arbitrary interface addresses.
 | `RUNNER_GEMINI_HOME` | `~/.local/state/slab-runner/gemini` | Dedicated persistent Gemini account state used only by Slab Runner        |
 | `RUNNER_TOKEN`       | unset                               | Optional local bearer token, minimum 16 characters                        |
 | `RUNNER_TOKEN_FILE`  | unset                               | File containing the bearer token; mutually exclusive with `RUNNER_TOKEN`  |
+| `RUNNER_THREAD_IDLE_HOURS` | `24`                          | Hours without use after which a Codex conversation is unloaded from memory (1 to 720) |
 
 When `RUNNER_TOKEN` is set, every operational endpoint accepts either `Authorization: Bearer <token>` or `X-Runner-Token: <token>`. `GET /health` remains available for local health probes.
 
@@ -91,6 +92,16 @@ Runner starts Codex with `RUNNER_CODEX_HOME`, not the user's primary
 authentication into that private directory and writes a managed config without
 MCP servers. Work, Docs, and integration MCP definitions are supplied per run by
 the control plane, so global Codex MCP entries cannot become agent tools.
+
+### Idle conversations
+
+Codex keeps a conversation in memory, with its MCP connections, for as long as
+Runner is subscribed to it. Every 15 minutes Runner releases the conversations
+that nobody used for `RUNNER_THREAD_IDLE_HOURS`, and Codex unloads them about 30
+minutes later. Conversations with an active run are never released. Nothing is
+lost: the history stays in `RUNNER_CODEX_HOME`, and the next message continues
+from it. Each release writes an `idle conversations released` log line with the
+counts.
 
 ## HTTP API
 

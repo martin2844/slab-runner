@@ -54,7 +54,10 @@ async function main(): Promise<void> {
     config.codexHome,
   );
   const adapters = [
-    new CodexAdapter(connection, config.safeCwd),
+    new CodexAdapter(connection, config.safeCwd, {
+      threadIdleMs: config.threadIdleMs,
+      logger,
+    }),
     new ClaudeAdapter(config.safeCwd),
     new DirectApiAdapter(),
     new GeminiAdapter(config.safeCwd, config.geminiHome, config.geminiBin),

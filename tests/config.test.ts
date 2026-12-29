@@ -32,6 +32,24 @@ describe("loadConfig", () => {
     expect(config.codexAuthSourceFile).toContain(".codex/auth.json");
   });
 
+  it("unloads conversations after a day without use unless configured", () => {
+    const hour = 60 * 60_000;
+    expect(loadConfig({}).threadIdleMs).toBe(24 * hour);
+    expect(loadConfig({ RUNNER_THREAD_IDLE_HOURS: "" }).threadIdleMs).toBe(
+      24 * hour,
+    );
+    expect(loadConfig({ RUNNER_THREAD_IDLE_HOURS: "1.5" }).threadIdleMs).toBe(
+      1.5 * hour,
+    );
+  });
+
+  it.each(["-1", "0", "721", "tomorrow"])(
+    "rejects RUNNER_THREAD_IDLE_HOURS=%s",
+    (value) => {
+      expect(() => loadConfig({ RUNNER_THREAD_IDLE_HOURS: value })).toThrow();
+    },
+  );
+
   it.each(["192.168.1.10", "example.test"])(
     "rejects unsupported host %s",
     (host) => {
