@@ -18,6 +18,7 @@ import {
 } from "../lib/observability.js";
 import { toolTargetMetadata } from "../lib/tool-event-metadata.js";
 import { failOpenTools } from "../lib/open-tool-lifecycle.js";
+import type { Logger } from "../lib/logger.js";
 import type {
   RuntimeAdapter,
   RuntimeAuthMode,
@@ -114,18 +115,36 @@ export const CODEX_RUNTIME_DEFINITION = {
   },
 } satisfies RuntimeDefinition;
 
+const DEFAULT_THREAD_IDLE_MS = 24 * 60 * 60_000;
+const IDLE_THREAD_SWEEP_INTERVAL_MS = 15 * 60_000;
+const IDLE_THREAD_REQUEST_TIMEOUT_MS = 10_000;
+
+export interface CodexAdapterOptions {
+  /** How long a conversation may stay unused before Codex is told to unload it. */
+  threadIdleMs?: number;
+  logger?: Logger;
+}
+
 export class CodexAdapter implements RuntimeAdapter {
   readonly definition = CODEX_RUNTIME_DEFINITION;
   readonly #runs = new Map<string, ActiveRun>();
   readonly #runByThread = new Map<string, ActiveRun>();
   readonly #threadModels = new Map<string, string>();
+  readonly #threadLastUsedAt = new Map<string, number>();
+  readonly #threadIdleMs: number;
+  readonly #logger: Logger | undefined;
+  #idleThreadTimer: NodeJS.Timeout | null = null;
+  #releasingIdleThreads = false;
   readonly #captureFullToolPayloads =
     process.env.RUNNER_OBSERVABILITY_FULL_PAYLOADS === "true";
 
   constructor(
     private readonly connection: AppServerConnection,
     private readonly safeCwd: string,
+    options: CodexAdapterOptions = {},
   ) {
+    this.#threadIdleMs = options.threadIdleMs ?? DEFAULT_THREAD_IDLE_MS;
+    this.#logger = options.logger;
     connection.on("notification", (message) =>
       this.handleNotification(message),
     );
@@ -136,6 +155,11 @@ export class CodexAdapter implements RuntimeAdapter {
   }
 
   async start(): Promise<void> {
+    // Started first: the connection keeps retrying when Codex is not up yet.
+    this.#idleThreadTimer ??= setInterval(
+      () => void this.releaseIdleThreads(),
+      IDLE_THREAD_SWEEP_INTERVAL_MS,
+    ).unref();
     await this.connection.start();
   }
 
@@ -194,7 +218,9 @@ export class CodexAdapter implements RuntimeAdapter {
       "thread/start",
       this.threadParams(request),
     );
-    return this.rememberThreadModel(result, request.runtime.model);
+    const threadId = this.rememberThreadModel(result, request.runtime.model);
+    this.#threadLastUsedAt.set(threadId, Date.now());
+    return threadId;
   }
 
   async resumeThread(request: AgentExecutionRequest): Promise<string> {
@@ -227,11 +253,10 @@ export class CodexAdapter implements RuntimeAdapter {
         result,
         request.runtime.model,
       );
-      // Release the old subscription; Codex unloads it after its idle grace
-      // period. Failure here must not discard the successfully continued thread.
-      await this.connection
-        .request("thread/unsubscribe", { threadId })
-        .catch(() => {});
+      // Failure here must not discard the successfully continued thread; the
+      // idle sweep retries it.
+      await this.releaseThread(threadId);
+      this.#threadLastUsedAt.set(continuedThreadId, Date.now());
       return continuedThreadId;
     } catch (error) {
       throw normalizeRuntimeError(error);
@@ -358,6 +383,8 @@ export class CodexAdapter implements RuntimeAdapter {
   }
 
   async shutdown(): Promise<void> {
+    if (this.#idleThreadTimer) clearInterval(this.#idleThreadTimer);
+    this.#idleThreadTimer = null;
     for (const run of this.#runs.values()) {
       this.finish(
         run,
@@ -365,6 +392,52 @@ export class CodexAdapter implements RuntimeAdapter {
       );
     }
     await this.connection.stop();
+  }
+
+  /**
+   * Codex keeps every conversation loaded, with its MCP clients, for as long as
+   * this connection is subscribed to it. Release the ones nobody used lately:
+   * their history stays on disk and the next run forks it from there.
+   */
+  async releaseIdleThreads(): Promise<void> {
+    if (this.#releasingIdleThreads || !this.connection.ready) return;
+    this.#releasingIdleThreads = true;
+    try {
+      const loaded = await this.loadedThreadIds();
+      const now = Date.now();
+      const stillLoaded = new Set(loaded);
+      for (const threadId of this.#threadLastUsedAt.keys()) {
+        if (!stillLoaded.has(threadId)) this.#threadLastUsedAt.delete(threadId);
+      }
+      let released = 0;
+      let failed = 0;
+      for (const threadId of loaded) {
+        if (this.#runByThread.has(threadId)) continue;
+        const lastUsedAt = this.#threadLastUsedAt.get(threadId);
+        if (lastUsedAt === undefined) {
+          // Not opened by a run (a sub-agent, for example): count from now.
+          this.#threadLastUsedAt.set(threadId, now);
+          continue;
+        }
+        if (now - lastUsedAt < this.#threadIdleMs) continue;
+        if (await this.releaseThread(threadId)) released += 1;
+        else failed += 1;
+      }
+      if (released > 0 || failed > 0) {
+        this.#logger?.info("idle conversations released", {
+          runtime: this.definition.id,
+          released,
+          failed,
+          loaded: loaded.length,
+        });
+      }
+    } catch {
+      this.#logger?.warn("idle conversations could not be checked", {
+        runtime: this.definition.id,
+      });
+    } finally {
+      this.#releasingIdleThreads = false;
+    }
   }
 
   contextProfile(request: AgentExecutionRequest): Record<string, unknown> {
@@ -427,6 +500,33 @@ export class CodexAdapter implements RuntimeAdapter {
         serverCount: request.mcpServers.length,
       },
     };
+  }
+
+  private async loadedThreadIds(): Promise<string[]> {
+    const result = await this.connection.request(
+      "thread/loaded/list",
+      {},
+      { signal: AbortSignal.timeout(IDLE_THREAD_REQUEST_TIMEOUT_MS) },
+    );
+    const data = this.record(result).data;
+    return Array.isArray(data)
+      ? data.filter((id): id is string => typeof id === "string")
+      : [];
+  }
+
+  /** Codex unloads a released conversation after its own grace period. */
+  private async releaseThread(threadId: string): Promise<boolean> {
+    try {
+      await this.connection.request(
+        "thread/unsubscribe",
+        { threadId },
+        { signal: AbortSignal.timeout(IDLE_THREAD_REQUEST_TIMEOUT_MS) },
+      );
+      this.#threadLastUsedAt.delete(threadId);
+      return true;
+    } catch {
+      return false;
+    }
   }
 
   private assertAvailable(): void {
@@ -1256,6 +1356,8 @@ export class CodexAdapter implements RuntimeAdapter {
         new RunnerError("RUNTIME_CRASHED", "Codex runtime crashed", 502),
       );
     }
+    // The next Codex process starts with nothing loaded.
+    this.#threadLastUsedAt.clear();
   }
 
   private finish(run: ActiveRun, error?: Error): void {
@@ -1267,6 +1369,7 @@ export class CodexAdapter implements RuntimeAdapter {
       this.#runByThread.delete(run.threadId);
     }
     this.#threadModels.delete(run.threadId);
+    this.#threadLastUsedAt.set(run.threadId, Date.now());
     run.approvals.clear();
     run.approvalsByNativeId.clear();
     run.terminalToolIds.clear();

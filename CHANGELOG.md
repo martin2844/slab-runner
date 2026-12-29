@@ -11,6 +11,10 @@ All notable changes to Slab Runner are documented in this file.
 - `RUNNER_MAX_ACTIVE_RUNS` concurrency limit (`429 RUNNER_AT_CAPACITY`).
 - Docker `code` build target with git and build tools.
 
+### Fixed
+
+- Codex conversations unused for 24 hours are unloaded from memory (`RUNNER_THREAD_IDLE_HOURS`). Runner used to keep the last copy of every conversation, and its MCP connections, loaded until the next restart.
+
 ### Security
 
 - Code profile publishing no longer runs credentialed git inside the agent's checkout: changes are committed without credentials or hooks, fetched into a fresh temporary bare repository, and checked and pushed from there. All runner git commands ignore system/global config, replace objects and inherited `GIT_*` variables.
